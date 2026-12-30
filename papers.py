@@ -3,6 +3,9 @@
 
   papers.py fetch            add today's announced papers (RSS)
   papers.py fetch --days 4   backfill missed days (arXiv API)
+  papers.py titles           list the titles of unscored papers (--offset N for more)
+  papers.py shortlist ID...  keep these for abstract review, screen out all other
+                             unscored papers (--none to screen out every one)
   papers.py pending          print a batch of unscored papers as JSON
   papers.py save FILE        save scores: [{"id": "...", "score": 0-10, "reason": "..."}]
   papers.py digest           print the best unsent papers as JSON
@@ -136,6 +139,34 @@ def cmd_fetch(db, config, args):
     print(f"{seen} papers in feed, {added} new to the queue")
 
 
+def cmd_titles(db, config, args):
+    total = db.execute("SELECT COUNT(*) FROM papers WHERE status = 'new'").fetchone()[0]
+    rows = db.execute(
+        "SELECT id, title FROM papers WHERE status = 'new' ORDER BY id LIMIT ? OFFSET ?",
+        (args.limit, args.offset),
+    ).fetchall()
+    for row in rows:
+        print(row["id"], row["title"])
+    end = args.offset + len(rows)
+    more = f"; continue with --offset {end}" if end < total else "; end of list"
+    print(f"[{len(rows)} shown, {end} of {total}{more}]")
+
+
+def cmd_shortlist(db, config, args):
+    keep = {strip_version(i) for i in args.ids}
+    if bool(keep) == args.none:
+        sys.exit("error: give the IDs to keep, or --none; nothing changed")
+    new = {r["id"] for r in db.execute("SELECT id FROM papers WHERE status = 'new'")}
+    if keep - new:
+        sys.exit(f"error: not unscored papers: {sorted(keep - new)}; nothing changed")
+    # Screened-out papers get no score, so they can never reach a digest.
+    db.executemany(
+        "UPDATE papers SET status = 'scored', reason = 'screened out by title' WHERE id = ?",
+        [(i,) for i in new - keep],
+    )
+    print(f"{len(keep)} kept for abstract review, {len(new - keep)} screened out")
+
+
 def cmd_pending(db, config, args):
     rows = db.execute(
         "SELECT id, title, abstract, authors FROM papers WHERE status = 'new' "
@@ -205,6 +236,14 @@ def main():
     p = commands.add_parser("fetch")
     p.add_argument("--days", type=int, help="backfill this many days using the API")
     p.set_defaults(run=cmd_fetch)
+    p = commands.add_parser("titles")
+    p.add_argument("--limit", type=int, default=150)
+    p.add_argument("--offset", type=int, default=0)
+    p.set_defaults(run=cmd_titles)
+    p = commands.add_parser("shortlist")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--none", action="store_true", help="screen out every unscored paper")
+    p.set_defaults(run=cmd_shortlist)
     p = commands.add_parser("pending")
     p.add_argument("--limit", type=int)
     p.set_defaults(run=cmd_pending)
