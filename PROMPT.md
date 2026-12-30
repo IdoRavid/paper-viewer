@@ -7,7 +7,24 @@ The task message gives the slug of my private storage artifact. Its `days` colle
 3. **Fetch.** Run `python3 papers.py fetch`. If load said MISSED days, also run the `fetch --days N` it gives. If fetching fails, continue and remember it for steps 7 and 8.
 4. **Screen by title.** Read interests.md. Run `python3 papers.py titles`, and repeat with the `--offset` it gives until it says "end of list". Judge each title yourself against interests.md; do not write a keyword-matching script. Keep every paper that could plausibly fit, including vague titles you are unsure about; there is no limit on how many. Then run `python3 papers.py shortlist ID ID ...` once with all the IDs you kept (or `--none`). Everything else is screened out for good, so see the whole list first. Skip this step if there are no titles.
 5. **Score by abstract.** Run `python3 papers.py pending`. It prints one batch of shortlisted papers as JSON. Judge each title and abstract yourself against interests.md. Do not open the full papers. Write every paper in the batch to scores.json as `[{"id": "...", "score": 0-10, "reason": "one short sentence"}]`, then run `python3 papers.py save scores.json`. Repeat until `pending` prints `[]`. Be strict: 8 or more means I would be sorry to miss it.
-6. **Write the message.** Run `python3 papers.py digest`. Write message.txt as plain text I can read on my phone, best paper first: title, first author, link, and one sentence on what it found and why it fits my interests. No Markdown. If the digest is empty, write "No relevant papers today."
+6. **Write the message.** Run `python3 papers.py digest`, then `python3 papers.py authors ID ...` with its IDs to find institutions. Write message.txt in exactly this form, best paper first, with one blank line between papers. DATES is the range that `load` printed after "DATES covered:".
+
+   ```
+   arXiv, DATES
+
+   *Paper title*
+   First Author, Last Author (Institution)
+   What they did and found.
+   https://arxiv.org/abs/ID
+   ```
+
+   - **Summary:** one sentence, or two short ones, 40 words at most. Say what they did and what came out of it, the way a colleague in the field would tell me over coffee. Start with "They" or with the thing they studied. Use plain verbs and ordinary word order, and explain in passing any term the paper made up. Give a number only if it is the point. No semicolons, dashes, stacked noun phrases, clipped sentences without a subject, or words like "reveals", "highlights", "novel", "crucially". Do not say why it fits my interests, and do not restate the title.
+     - Too compressed: "Added a true fact about another entity to two-step lookup prompts; small transformers followed wrong suggestions 41% of the time, up from 20%, and patching traced this to query-key matching on that entity."
+     - Good: "They gave small transformers a wrong hint plus a true fact about some other entity, and the models fell for the hint twice as often. Patching shows that attention looks up the wrong entity."
+   - **People:** the first and last author, joined by "…" if there are others between them; all of them if there are three or fewer. Give the main one or two institutions by their common short name. If the author block does not make the institution clear, leave it out; never guess.
+   - **Asterisks:** put them around the title line only. `send` uses them to find the titles, which the Slack workflow makes bold.
+   - **Nothing else:** no counts, scores, notes or closing line. The only exception is one short line if fetching failed.
+   - If the digest is empty, write only the first line and "No relevant papers."
 7. **Save, then send, then confirm.** In this order:
    - Run `python3 papers.py mark-sent` with the digest IDs (skip if empty), then `python3 papers.py record record.json --message message.txt` (add `--fetch-failed` if step 3 failed).
    - Save record.json as `days/<today>` with db_write_files (op set). If this fails, do not send the digest; send the failure note.
