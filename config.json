@@ -1,0 +1,7 @@
+{
+  "categories": ["cs.CL", "cs.LG"],
+  "include_cross_lists": true,
+  "batch_size": 40,
+  "min_score": 7,
+  "digest_size": 8
+}
