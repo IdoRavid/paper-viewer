@@ -1,3 +1,5 @@
 papers.db*
 scores.json
 __pycache__/
+message.txt
+record.json

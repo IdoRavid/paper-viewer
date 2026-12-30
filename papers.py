@@ -10,12 +10,16 @@
   papers.py save FILE        save scores: [{"id": "...", "score": 0-10, "reason": "..."}]
   papers.py digest           print the best unsent papers as JSON
   papers.py mark-sent ID...  mark papers as delivered
+  papers.py load FILE        rebuild the queue from saved day records (JSON lines)
+  papers.py record FILE      write today's day record; --message FILE, --state, --fetch-failed
+  papers.py send FILE        post a text file to the Slack workflow in $SLACK_WEBHOOK
   papers.py stats            count papers by status
 
 Status goes new -> scored -> sent.
 """
 import argparse
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -26,6 +30,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 RSS_NS = {
@@ -34,6 +39,7 @@ RSS_NS = {
 }
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 API_PAGE = 500
+TIMEZONE = ZoneInfo("Asia/Jerusalem")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS papers (
@@ -221,6 +227,95 @@ def cmd_mark_sent(db, config, args):
     print(f"{count} of {len(args.ids)} papers marked sent")
 
 
+def today():
+    return datetime.now(TIMEZONE).date()
+
+
+def cmd_load(db, config, args):
+    """Each line is {"id": "YYYY-MM-DD", "data": <day record>}, as the database exports it."""
+    text = Path(args.file).read_text("utf-8") if args.file != "none" else ""
+    days = sorted(
+        ((d["id"], d["data"]) for d in map(json.loads, filter(str.strip, text.splitlines()))),
+        key=lambda day: day[0],
+    )
+    # Day records keep only IDs, so papers already dealt with come back without text.
+    add = (
+        "INSERT OR IGNORE INTO papers (id, title, abstract, authors, categories, status, reason) "
+        "VALUES (?, '', '', '', '', 'scored', 'seen on an earlier day')"
+    )
+    for _, day in days:
+        db.executemany(add, [(i,) for i in day["seen"]])
+        for p in day["leftover"]:
+            db.execute(add, (p["id"],))
+            db.execute(
+                "UPDATE papers SET title = ?, authors = ?, score = ?, reason = ? "
+                "WHERE id = ? AND status != 'sent'",
+                (p["title"], p["authors"], p["score"], p["reason"], p["id"]),
+            )
+        for i in day["digest"]:
+            db.execute(add, (i,))
+            db.execute("UPDATE papers SET status = 'sent' WHERE id = ?", (i,))
+    print(f"{len(days)} day records loaded")
+    unsent = [day_id for day_id, day in days if day["state"] != "sent"]
+    if unsent:
+        print("UNSENT digests:", ", ".join(unsent))
+    if any(day_id == today().isoformat() for day_id, _ in days):
+        print("TODAY already has a record")
+    fetched = [day_id for day_id, day in days if day["fetched"]]
+    if fetched:
+        gap = (today() - datetime.strptime(fetched[-1], "%Y-%m-%d").date()).days
+        if gap > 1:
+            # Announcements trail submissions by up to about four days over a weekend.
+            print(f"MISSED days: also run fetch --days {gap + 4}")
+
+
+def cmd_record(db, config, args):
+    left = db.execute("SELECT COUNT(*) FROM papers WHERE status = 'new'").fetchone()[0]
+    if left:
+        sys.exit(f"error: {left} papers still unscored; nothing written")
+    def ids(where):
+        return [r["id"] for r in db.execute(f"SELECT id FROM papers WHERE {where} ORDER BY id")]
+    leftover = db.execute(
+        "SELECT id, title, authors, score, reason FROM papers "
+        "WHERE status = 'scored' AND score >= ? ORDER BY id", (config["min_score"],)
+    )
+    record = {
+        "state": args.state,
+        "fetched": not args.fetch_failed,
+        "seen": ids("title != ''"),
+        "digest": ids("status = 'sent' AND sent_at IS NOT NULL"),
+        "leftover": [dict(r) for r in leftover],
+        "message": Path(args.message).read_text("utf-8"),
+    }
+    Path(args.file).write_text(json.dumps(record, ensure_ascii=False), "utf-8")
+    print(f"record for {today()}: {len(record['seen'])} seen, {len(record['digest'])} in digest, "
+          f"{len(record['leftover'])} left over")
+
+
+def cmd_send(db, config, args):
+    # Never print the URL: anyone who has it can post to the workflow.
+    url = os.environ.get("SLACK_WEBHOOK", "").strip()
+    if not url.startswith("https://hooks.slack.com/"):
+        sys.exit("error: SLACK_WEBHOOK is missing or not a Slack URL; not sent")
+    text = Path(args.file).read_text("utf-8").strip()
+    if not text:
+        sys.exit("error: empty message; not sent")
+    request = urllib.request.Request(
+        url, data=json.dumps({"digest": text}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:  # one attempt only: a retry after a timeout could deliver twice
+        with urllib.request.urlopen(request, timeout=30) as response:
+            ok = json.loads(response.read()).get("ok") is True
+    except urllib.error.HTTPError as error:
+        sys.exit(f"error: Slack refused the message (HTTP {error.code}); not sent")
+    except Exception as error:
+        sys.exit(f"error: no clear answer from Slack ({type(error).__name__}); may have been sent")
+    if not ok:
+        sys.exit("error: Slack did not accept the message")
+    print("accepted by Slack")
+
+
 def cmd_stats(db, config, args):
     for row in db.execute("SELECT status, COUNT(*) AS n FROM papers GROUP BY status"):
         print(f"{row['status']}: {row['n']}")
@@ -255,6 +350,18 @@ def main():
     p = commands.add_parser("mark-sent")
     p.add_argument("ids", nargs="+")
     p.set_defaults(run=cmd_mark_sent)
+    p = commands.add_parser("load")
+    p.add_argument("file", help="exported day records, or none on the first run")
+    p.set_defaults(run=cmd_load)
+    p = commands.add_parser("record")
+    p.add_argument("file")
+    p.add_argument("--message", required=True, help="text file with the digest message")
+    p.add_argument("--state", choices=["pending", "sent"], default="pending")
+    p.add_argument("--fetch-failed", action="store_true")
+    p.set_defaults(run=cmd_record)
+    p = commands.add_parser("send")
+    p.add_argument("file", help="text file with the message")
+    p.set_defaults(run=cmd_send)
     p = commands.add_parser("stats")
     p.set_defaults(run=cmd_stats)
 
