@@ -9,6 +9,7 @@
   papers.py pending          print a batch of unscored papers as JSON
   papers.py save FILE        save scores: [{"id": "...", "score": 0-10, "reason": "..."}]
   papers.py digest           print the best unsent papers as JSON
+  papers.py authors ID...    print each paper's author block, for institutions
   papers.py mark-sent ID...  mark papers as delivered
   papers.py load FILE        rebuild the queue from saved day records (JSON lines)
   papers.py record FILE      write today's day record; --message FILE, --state, --fetch-failed
@@ -22,13 +23,14 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -40,6 +42,7 @@ RSS_NS = {
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 API_PAGE = 500
 TIMEZONE = ZoneInfo("Asia/Jerusalem")
+WORKFLOW_SLOTS = 4  # the Slack workflow has title1-title4 and text1-text4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS papers (
@@ -217,6 +220,24 @@ def cmd_digest(db, config, args):
     print(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=1))
 
 
+def author_block(paper_id):
+    """Text above the abstract. The feed and API do not carry institutions."""
+    pdf = http_get(f"https://export.arxiv.org/pdf/{paper_id}", attempts=2)
+    text = subprocess.run(
+        ["pdftotext", "-l", "1", "-", "-"], input=pdf, capture_output=True, check=True, timeout=60
+    ).stdout.decode("utf-8", "replace")
+    return clean(re.split(r"\bA\s?bstract\b", text, maxsplit=1, flags=re.I)[0])
+
+
+def cmd_authors(db, config, args):
+    for paper_id in map(strip_version, args.ids):
+        try:
+            print(f"{paper_id}: {author_block(paper_id)[:1500]}")
+        except Exception as error:
+            print(f"{paper_id}: unavailable ({type(error).__name__})")
+        time.sleep(3)
+
+
 def cmd_mark_sent(db, config, args):
     count = 0
     for paper_id in args.ids:
@@ -229,6 +250,14 @@ def cmd_mark_sent(db, config, args):
 
 def today():
     return datetime.now(TIMEZONE).date()
+
+
+def date_range(start, end):
+    if start >= end:
+        return f"{end.day} {end:%B}"
+    if start.month == end.month:
+        return f"{start.day}-{end.day} {end:%B}"
+    return f"{start.day} {start:%B} - {end.day} {end:%B}"
 
 
 def cmd_load(db, config, args):
@@ -261,12 +290,15 @@ def cmd_load(db, config, args):
         print("UNSENT digests:", ", ".join(unsent))
     if any(day_id == today().isoformat() for day_id, _ in days):
         print("TODAY already has a record")
-    fetched = [day_id for day_id, day in days if day["fetched"]]
-    if fetched:
-        gap = (today() - datetime.strptime(fetched[-1], "%Y-%m-%d").date()).days
-        if gap > 1:
-            # Announcements trail submissions by up to about four days over a weekend.
-            print(f"MISSED days: also run fetch --days {gap + 4}")
+    end = today()
+    fetched = [day_id for day_id, day in days if day["fetched"] and day_id < end.isoformat()]
+    start = date.fromisoformat(fetched[-1]) + timedelta(days=1) if fetched else end
+    print("DATES covered:", date_range(start, end))
+    # arXiv announces nothing on Saturday or Sunday, so only skipped weekdays count.
+    skipped = [start + timedelta(days=i) for i in range((end - start).days)]
+    if any(day.weekday() < 5 for day in skipped):
+        # Announcements trail submissions by up to about four days over a weekend.
+        print(f"MISSED days: also run fetch --days {len(skipped) + 5}")
 
 
 def cmd_record(db, config, args):
@@ -292,6 +324,30 @@ def cmd_record(db, config, args):
           f"{len(record['leftover'])} left over")
 
 
+def workflow_fields(text):
+    """Slack does not format text inside a workflow variable, so the workflow itself makes
+    title1-title4 bold. Every variable is always sent; unused ones are empty."""
+    fields = {"header": ""}
+    for n in range(1, WORKFLOW_SLOTS + 1):
+        fields[f"title{n}"] = fields[f"text{n}"] = ""
+    header, papers = [], []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        first, _, rest = block.partition("\n")
+        title = re.fullmatch(r"\*(.+)\*", first.strip())
+        if title and rest.strip():
+            papers.append((title.group(1), rest.strip()))
+        elif papers:
+            sys.exit("error: text after the papers that is not a paper; not sent")
+        else:
+            header.append(block)
+    if len(papers) > WORKFLOW_SLOTS:
+        sys.exit(f"error: more than {WORKFLOW_SLOTS} papers; not sent")
+    fields["header"] = "\n".join(header)
+    for n, (title, body) in enumerate(papers, 1):
+        fields[f"title{n}"], fields[f"text{n}"] = title, body
+    return fields
+
+
 def cmd_send(db, config, args):
     # Never print the URL: anyone who has it can post to the workflow.
     url = os.environ.get("SLACK_WEBHOOK", "").strip()
@@ -301,7 +357,7 @@ def cmd_send(db, config, args):
     if not text:
         sys.exit("error: empty message; not sent")
     request = urllib.request.Request(
-        url, data=json.dumps({"digest": text}).encode(),
+        url, data=json.dumps(workflow_fields(text)).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:  # one attempt only: a retry after a timeout could deliver twice
@@ -347,6 +403,9 @@ def main():
     p.set_defaults(run=cmd_save)
     p = commands.add_parser("digest")
     p.set_defaults(run=cmd_digest)
+    p = commands.add_parser("authors")
+    p.add_argument("ids", nargs="+")
+    p.set_defaults(run=cmd_authors)
     p = commands.add_parser("mark-sent")
     p.add_argument("ids", nargs="+")
     p.set_defaults(run=cmd_mark_sent)
