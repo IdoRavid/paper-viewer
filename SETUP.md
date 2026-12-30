@@ -1,4 +1,6 @@
-# One-time setup, for Codex
+# One-time setup, for Codex (outdated)
+
+**Do not follow these steps.** The daily digest now runs as a Claude Code cloud task, described in `CLAUDE.md`. Creating the schedule below as well would send duplicates.
 
 Read AGENTS.md first. Do these steps in order, and stop to ask me where it says so.
 
